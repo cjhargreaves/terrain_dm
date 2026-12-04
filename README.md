@@ -6,28 +6,12 @@ no water was excessively used in the development of this repo
 
 ## model
 
-```mermaid
-flowchart TD
-    IN[noisy heightmap + timestep] --> IC[init conv]
-
-    IC --> D1[ResBlock → ResBlock → LinearAttention → Downsample<br/>128 × 128]
-    D1 --> D2[ResBlock → ResBlock → LinearAttention → Downsample<br/>64 × 64]
-    D2 --> D3[ResBlock → ResBlock → LinearAttention → Conv<br/>32 × 32]
-
-    D3 --> M[ResBlock → SpatialAttention → ResBlock<br/>middle]
-
-    M --> U1[ResBlock → ResBlock → LinearAttention → Upsample<br/>32 × 32]
-    U1 --> U2[ResBlock → ResBlock → LinearAttention → Upsample<br/>64 × 64]
-    U2 --> U3[ResBlock → ResBlock → LinearAttention → Conv<br/>128 × 128]
-
-    U3 --> F[ResBlock → final conv]
-    F --> OUT[predicted noise]
-
-    D1 -. skip .-> U3
-    D2 -. skip .-> U2
-    D3 -. skip .-> U1
-    IC -. skip .-> F
-```
+1. Conv2d
+2. Down levels (x3): ResBlock, ResBlock, LinearAttention, Downsample
+3. Middle: ResBlock, SpatialAttention, ResBlock
+4. Up levels (x3): ResBlock, ResBlock, LinearAttention, Upsample
+5. ResBlock
+6. Conv2d
 
 ## original heightmaps
 
