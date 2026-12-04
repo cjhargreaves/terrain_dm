@@ -2,197 +2,147 @@ import math
 import torch
 import torch.nn as nn
 
-from inspect import isfunction
+from layers import (
+    ResBlock,
+    LinearAttention,
+    SpatialAttention,
+    PreNorm,
+    Residual,
+    Downsample,
+    Upsample,
+    SinusoidalPositionEmbeddings,
+)
 
 
-# helpers
-
-
-
-# upsample
-
-# scale_factor doubles the height and width
-# kernel_size of 3
-def Upsample(in_channels, out_channels):
-    return nn.Sequential(
-        nn.Upsample(scale_factor=2, mode="nearest"),
-        nn.Conv2d(in_channels, out_channels, 3, padding=1),
-    )
-
-# PixelUnshuffle splits each 2x2 patch into 4 channels
-def Downsample(in_channels, out_channels):
-    return nn.Sequential(
-        nn.PixelUnshuffle(2),
-        nn.Conv2d(in_channels * 4, out_channels, 1),
-    )
-
-
-# allows us to represent a single timestep as a vector of dim d
-# this is to be able to distinguish between stages of diffusion
-class SinusoidalPositionEmbeddings(nn.Module):
-    def __init__(self, dim):
-        super().__init__()
-        self.dim = dim
-
-
-    def forward(self, time):
-        device = time.device
-        half_dim = self.dim // 2
-        const = math.log(10000) / (half_dim - 1)
-        
-        embeddings = torch.exp(torch.arange(half_dim, device=device) * -const)
-        embeddings = time[:, None] * embeddings[None, :]
-        embeddings = torch.cat((embeddings.sin(), embeddings.cos()), dim=-1)
-
-        return embeddings
-
-
-# ReLU(x) = max(0, x)
-# SiLU(x) = x * sigmoid(x)
-class Block(nn.Module):
-    def __init__(self, in_channels, out_channels, groups=8):
-        super().__init__()
-        
-        self.conv = nn.Conv2d(in_channels, out_channels, 3, padding=1)
-        self.norm = nn.GroupNorm(groups, out_channels)
-        self.act = nn.SiLU()
-
-    def forward(self, features, time_scale_shift=None):
-        features = self.conv(features)
-        features = self.norm(features)
-
-        if time_scale_shift is not None:
-            scale, shift = time_scale_shift
-            features = features * (scale + 1) + shift
-
-        features = self.act(features)
-        return features
-
-
-class ResBlock(nn.Module):
-    def __init__(self, in_channels, out_channels, time_emb_dim=None, groups=8)  :
+class Unet(nn.Module):
+    def __init__(
+        self,
+        dim,
+        init_dim=None,
+        out_dim=None,
+        dim_mults=(1, 2, 4, 8),
+        channels=3,
+        self_condition=False,
+        resnet_block_groups=4,
+    ):
         super().__init__()
 
-        if time_emb_dim is not None:
-            self.time_mlp = nn.Sequential(
-                    nn.SiLU(),
-                    nn.Linear(time_emb_dim, out_channels * 2)
+        self.channels = channels
+        self.self_condition = self_condition
+        input_channels = channels * (2 if self_condition else 1)
 
-            )
-        else:
-            self.time_mlp = None
+        if init_dim is None:
+            init_dim = dim
 
-        self.block1 = Block(in_channels, out_channels, groups=groups)
-        self.block2 = Block(in_channels, out_channels, groups=groups)
+        self.init_conv = nn.Conv2d(input_channels, init_dim, 1)
 
-        if in_channels != out_channels:
-            self.res_conv = nn.Conv2d(in_channels, out_channels, 1)
-        else:
-            self.res_conv = nn.Identity()
+        channel_sizes = [init_dim]
+        for mult in dim_mults:
+            channel_sizes.append(dim * mult)
 
-    def forward(self, features, time_emb=None):
-        time_scale_shift = None
+        channel_pairs = list(zip(channel_sizes[:-1], channel_sizes[1:]))
 
-        if self.time_mlp is not None and time_emb is not None:
-            time_emb = self.time_mlp(time_emb)
-            time_emb = time_emb[:, :, None, None]
-            time_scale_shift = time_emb.chunk(2, dim=1)
+        time_emb_dim = dim * 4
 
-        output = self.block1(features, time_scale_shift=time_scale_shift)
-        output = self.block2(output)
-
-        return output + self.res_conv(features)
-
-# attention
-class SelfAttention(nn.Module):
-    def __init__(self, in_features, out_features, heads=4):
-        super().__init__()
-
-        self.out_features = out_features
-        self.heads = heads
-        self.head_dim = out_features // heads
-
-        self.to_q = nn.Linear(in_features, out_features, False)
-        self.to_k = nn.Linear(in_features, out_features, False)
-        self.to_v = nn.Linear(in_features, out_features, False)
-    
-    def forward(self, x):
-        batch, tokens, features = x.shape
-
-        q = self.to_q(x)
-        k = self.to_k(x)
-        v = self.to_v(x)
-
-        q = q.reshape(batch, tokens, self.heads, self.head_dim).transpose(1, 2)
-        k = k.reshape(batch, tokens, self.heads, self.head_dim).transpose(1, 2)
-        v = v.reshape(batch, tokens, self.heads, self.head_dim).transpose(1, 2)
-
-        # QK^T
-        scores = q @ k.mT
-        scores = scores / math.sqrt(self.out_features)
-        weights = torch.softmax(scores, dim=-1)
-
-        output = weights @ v
-        output = output.reshape(batch, tokens, self.heads, self.head_dim).transpose(1, 2)
-
-        return output
-
-class SpatialAttention(nn.Module):
-    def __init__(self, in_channels):
-        super().__init__()
-
-        self.attention = SelfAttention(
-            in_features = in_channels,
-            out_features = in_channels
+        self.time_mlp = nn.Sequential(
+            SinusoidalPositionEmbeddings(dim),
+            nn.Linear(dim, time_emb_dim),
+            nn.GELU(),
+            nn.Linear(time_emb_dim, time_emb_dim),
         )
 
-    
-    def forward(self, x):
-        batch, channels, height, width = x.shape
+        self.downs = nn.ModuleList([])
+        self.ups = nn.ModuleList([])
+        num_levels = len(channel_pairs)
 
-        x_seq = x.flatten(2).transpose(1, 2)
+        for level, (in_channels, out_channels) in enumerate(channel_pairs):
+            is_last = level == num_levels - 1
 
-        output = self.attention(x_seq)
-        output = output.transpose(1, 2)
-        output = output.reshape(batch, channels, height, width)
-        return output
+            if is_last:
+                downsample = nn.Conv2d(in_channels, out_channels, 3, padding=1)
+            else:
+                downsample = Downsample(in_channels, out_channels)
 
-# high resolution feature maps can contain many spatial positions
-# for an image map with N = H x W
-# the matrix has N x N entries
-
-# dim_head - feature dim or each head
-class LinearAttention(nn.Module):
-    def __init__(self, in_channels, heads=4, dim_head=32):
-        super().__init__()
-
-        self.scale = dim_head**-0.5
-        self.heads = heads
-        self.dim_head = dim_head
-        inner_dim = heads * dim_head
-        
-        self.to_qkv = nn.Conv2d(in_channels, inner_dim * 3, 1, bias=False)
-        self.to_out = nn.Sequential(
-                nn.Conv2d(inner_dim, in_channels, 1),
-                nn.GroupNorm(1, in_channels)
+            self.downs.append(
+                nn.ModuleList(
+                    [
+                        ResBlock(in_channels, in_channels, time_emb_dim=time_emb_dim, groups=resnet_block_groups),
+                        ResBlock(in_channels, in_channels, time_emb_dim=time_emb_dim, groups=resnet_block_groups),
+                        Residual(PreNorm(in_channels, LinearAttention(in_channels))),
+                        downsample,
+                    ]
+                )
             )
-    
-    def forward(self, x):
-        b, c, h, w = x.shape
-        q, k, v = self.to_qkv(x).chunk(3, dim=1)
 
-        q = q.reshape(b, self.heads, self.dim_head, h*w)
-        k = k.reshape(b, self.heads, self.dim_head, h*w)
-        v = v.reshape(b, self.heads, self.dim_head, h*w)
+        mid_channels = channel_sizes[-1]
+        self.mid_block1 = ResBlock(mid_channels, mid_channels, time_emb_dim=time_emb_dim, groups=resnet_block_groups)
+        self.mid_attention = Residual(PreNorm(mid_channels, SpatialAttention(mid_channels)))
+        self.mid_block2 = ResBlock(mid_channels, mid_channels, time_emb_dim=time_emb_dim, groups=resnet_block_groups)
 
+        for level, (in_channels, out_channels) in enumerate(reversed(channel_pairs)):
+            is_last = level == num_levels - 1
 
+            if is_last:
+                upsample = nn.Conv2d(out_channels, in_channels, 3, padding=1)
+            else:
+                upsample = Upsample(out_channels, in_channels)
 
-        q = q.softmax(dim=-2)
-        k = k.softmax(dim=-1)
+            self.ups.append(
+                nn.ModuleList(
+                    [
+                        ResBlock(out_channels + in_channels, out_channels, time_emb_dim=time_emb_dim, groups=resnet_block_groups),
+                        ResBlock(out_channels + in_channels, out_channels, time_emb_dim=time_emb_dim, groups=resnet_block_groups),
+                        Residual(PreNorm(out_channels, LinearAttention(out_channels))),
+                        upsample,
+                    ]
+                )
+            )
 
-        q = q * self.scale
-        context = k @ v.transpose(-1, -2)
+        if out_dim is None:
+            out_dim = channels
+        self.out_dim = out_dim
 
-        output = context.transpose(-1, -2) @ q
-        output = output.reshape(b, self.heads * self.dim_head, h, w)
-        return self.to_out(output)
+        self.final_res_block = ResBlock(init_dim * 2, dim, time_emb_dim=time_emb_dim, groups=resnet_block_groups)
+        self.final_conv = nn.Conv2d(dim, out_dim, 1)
+
+    def forward(self, features, time, self_cond=None):
+        if self.self_condition:
+            if self_cond is None:
+                self_cond = torch.zeros_like(features)
+            features = torch.cat((self_cond, features), dim=1)
+
+        features = self.init_conv(features)
+        init_features = features.clone()
+
+        time_emb = self.time_mlp(time)
+
+        skips = []
+
+        for block1, block2, attention, downsample in self.downs:
+            features = block1(features, time_emb)
+            skips.append(features)
+
+            features = block2(features, time_emb)
+            features = attention(features)
+            skips.append(features)
+
+            features = downsample(features)
+
+        features = self.mid_block1(features, time_emb)
+        features = self.mid_attention(features)
+        features = self.mid_block2(features, time_emb)
+
+        for block1, block2, attention, upsample in self.ups:
+            features = torch.cat((features, skips.pop()), dim=1)
+            features = block1(features, time_emb)
+
+            features = torch.cat((features, skips.pop()), dim=1)
+            features = block2(features, time_emb)
+            features = attention(features)
+
+            features = upsample(features)
+
+        features = torch.cat((features, init_features), dim=1)
+
+        features = self.final_res_block(features, time_emb)
+        return self.final_conv(features)
