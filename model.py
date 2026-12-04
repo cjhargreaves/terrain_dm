@@ -2,8 +2,29 @@ import math
 import torch
 import torch.nn as nn
 
+from inspect import isfunction
 
 
+# helpers
+
+
+
+# upsample
+
+# scale_factor doubles the height and width
+# kernel_size of 3
+def Upsample(in_channels, out_channels):
+    return nn.Sequential(
+        nn.Upsample(scale_factor=2, mode="nearest"),
+        nn.Conv2d(in_channels, out_channels, 3, padding=1),
+    )
+
+# PixelUnshuffle splits each 2x2 patch into 4 channels
+def Downsample(in_channels, out_channels):
+    return nn.Sequential(
+        nn.PixelUnshuffle(2),
+        nn.Conv2d(in_channels * 4, out_channels, 1),
+    )
 
 
 # allows us to represent a single timestep as a vector of dim d
@@ -82,3 +103,96 @@ class ResBlock(nn.Module):
 
         return output + self.res_conv(features)
 
+# attention
+class SelfAttention(nn.Module):
+    def __init__(self, in_features, out_features, heads=4):
+        super().__init__()
+
+        self.out_features = out_features
+        self.heads = heads
+        self.head_dim = out_features // heads
+
+        self.to_q = nn.Linear(in_features, out_features, False)
+        self.to_k = nn.Linear(in_features, out_features, False)
+        self.to_v = nn.Linear(in_features, out_features, False)
+    
+    def forward(self, x):
+        batch, tokens, features = x.shape
+
+        q = self.to_q(x)
+        k = self.to_k(x)
+        v = self.to_v(x)
+
+        q = q.reshape(batch, tokens, self.heads, self.head_dim).transpose(1, 2)
+        k = k.reshape(batch, tokens, self.heads, self.head_dim).transpose(1, 2)
+        v = v.reshape(batch, tokens, self.heads, self.head_dim).transpose(1, 2)
+
+        # QK^T
+        scores = q @ k.mT
+        scores = scores / math.sqrt(self.out_features)
+        weights = torch.softmax(scores, dim=-1)
+
+        output = weights @ v
+        output = output.reshape(batch, tokens, self.heads, self.head_dim).transpose(1, 2)
+
+        return output
+
+class SpatialAttention(nn.Module):
+    def __init__(self, in_channels):
+        super().__init__()
+
+        self.attention = SelfAttention(
+            in_features = in_channels,
+            out_features = in_channels
+        )
+
+    
+    def forward(self, x):
+        batch, channels, height, width = x.shape
+
+        x_seq = x.flatten(2).transpose(1, 2)
+
+        output = self.attention(x_seq)
+        output = output.transpose(1, 2)
+        output = output.reshape(batch, channels, height, width)
+        return output
+
+# high resolution feature maps can contain many spatial positions
+# for an image map with N = H x W
+# the matrix has N x N entries
+
+# dim_head - feature dim or each head
+class LinearAttention(nn.Module):
+    def __init__(self, in_channels, heads=4, dim_head=32):
+        super().__init__()
+
+        self.scale = dim_head**-0.5
+        self.heads = heads
+        self.dim_head = dim_head
+        inner_dim = heads * dim_head
+        
+        self.to_qkv = nn.Conv2d(in_channels, inner_dim * 3, 1, bias=False)
+        self.to_out = nn.Sequential(
+                nn.Conv2d(inner_dim, in_channels, 1),
+                nn.GroupNorm(1, in_channels)
+            )
+    
+    def forward(self, x):
+        b, c, h, w = x.shape
+        q, k, v = self.to_qkv(x).chunk(3, dim=1)
+
+        q = q.reshape(b, self.heads, self.dim_head, h*w)
+        k = k.reshape(b, self.heads, self.dim_head, h*w)
+        v = v.reshape(b, self.heads, self.dim_head, h*w)
+
+
+
+        q = q.softmax(dim=-2)
+        k = k.softmax(dim=-1)
+
+        q = q * self.scale
+        context = k @ v.transpose(-1, -2)
+
+        output = context.transpose(-1, -2) @ q
+        output = output.reshape(b, self.heads * self.dim_head, h, w)
+        return self.to_out(output)
